@@ -1,35 +1,22 @@
 plugins {
     id 'com.android.application'
-    id 'org.jetbrains.kotlin.android'
 }
 
 android {
-    namespace 'com.hulk.port'
+    namespace 'com.hulk.launcher'
     compileSdk 34
-    ndkVersion '26.1.10909125'
+    ndkVersion '25.1.8937393'   // NDK r25b
 
     defaultConfig {
-        applicationId 'com.hulk.port'
-        minSdk 24
-        targetSdk 34
+        applicationId 'com.hulk.launcher'
+        minSdk 26
+        // targetSdk 28: supaya exec() dari file hasil ekstrak tetap diizinkan
+        targetSdk 28
         versionCode 1
-        versionName '0.1'
-
-        ndk {
-            abiFilters 'armeabi-v7a', 'arm64-v8a'
-        }
+        versionName '1.0'
+        ndk { abiFilters 'arm64-v8a' }
         externalNativeBuild {
-            cmake {
-                arguments '-DANDROID_STL=c++_static'
-                cppFlags '-std=c++17'
-            }
-        }
-    }
-
-    sourceSets {
-        main {
-            // Java SDLActivity dll. diambil dari SDL2 (didownload oleh scripts/fetch_deps.sh)
-            java.srcDir '../third_party/SDL/android-project/app/src/main/java'
+            cmake { cppFlags '-std=c++17' }
         }
     }
 
@@ -40,21 +27,24 @@ android {
         }
     }
 
-    androidResources {
-        noCompress 'mp4'
+    packaging {
+        jniLibs {
+            // wajib: libbox64.so diekstrak ke nativeLibraryDir supaya bisa di-exec
+            useLegacyPackaging = true
+            keepDebugSymbols += ['**/libbox64.so', '**/libwine.so']
+        }
     }
 
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
-    kotlinOptions {
-        jvmTarget = '17'
-    }
 
-    buildTypes {
-        release {
-            minifyEnabled false
-        }
-    }
+    lint { abortOnError false }
+    androidResources { noCompress 'exe', 'xz' }
+}
+
+dependencies {
+    implementation 'org.apache.commons:commons-compress:1.26.1'
+    implementation 'org.tukaani:xz:1.9'
 }
