@@ -1,8 +1,11 @@
-third_party/
 .gradle/
 build/
-app/build/
-.cxx/
 local.properties
-*.apk
-report.txt
+*.iml
+.idea/
+captures/
+# File game & bundle besar TIDAK di-commit (hak cipta / ukuran)
+app/src/main/assets/*.exe
+app/src/main/assets/wine_bundle.tar.xz
+app/src/main/jniLibs/arm64-v8a/libbox64.so
+box64/
