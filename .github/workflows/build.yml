@@ -2,36 +2,139 @@ name: Build APK
 
 on:
   push:
+    branches: [ main ]
+    tags: [ 'v*' ]
   workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  NDK_VERSION: 25.1.8937393   # NDK r25b
+  BOX64_REF: v0.3.6
+  UBUNTU_BASE_URL: https://cdimage.ubuntu.com/ubuntu-base/releases/22.04/release/ubuntu-base-22.04.5-base-amd64.tar.gz
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Download SDL2, miniaudio, stb
-        run: bash scripts/fetch_deps.sh
-
-      - name: Install NDK and CMake
+      - name: Install Android SDK/NDK r25b + CMake
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;26.1.10909125" "cmake;3.22.1"
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
+            "platforms;android-34" "build-tools;34.0.0" \
+            "ndk;${NDK_VERSION}" "cmake;3.22.1"
+          echo "NDK=$ANDROID_HOME/ndk/${NDK_VERSION}" >> $GITHUB_ENV
 
-      - uses: gradle/actions/setup-gradle@v4
+      - name: Compile Box64 (arm64-v8a)
+        run: |
+          git clone --depth 1 --branch ${BOX64_REF} https://github.com/ptitSeb/box64.git box64
+          cmake -S box64 -B box64/build \
+            -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DANDROID=1 \
+            -DARM_DYNAREC=ON \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build box64/build -j"$(nproc)"
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          cp box64/build/box64 app/src/main/jniLibs/arm64-v8a/libbox64.so
+          ls -l app/src/main/jniLibs/arm64-v8a
+
+      # --- Wine bundle: pakai URL sendiri (repo variable WINE_BUNDLE_URL) bila ada ---
+      - name: Download Wine bundle from WINE_BUNDLE_URL
+        if: ${{ vars.WINE_BUNDLE_URL != '' }}
+        run: |
+          curl -L --fail -o app/src/main/assets/wine_bundle.tar.xz "${{ vars.WINE_BUNDLE_URL }}"
+          ls -lh app/src/main/assets
+
+      # --- kalau tidak ada: rakit otomatis (Wine WoW64 + rootfs Ubuntu x86_64) ---
+      - name: Build Wine bundle automatically
+        if: ${{ vars.WINE_BUNDLE_URL == '' }}
+        run: |
+          set -e
+          sudo apt-get update && sudo apt-get install -y jq xz-utils
+
+          # 1) Wine WoW64 (64-bit yang bisa menjalankan game 32-bit) dari Kron4ek/Wine-Builds
+          WINE_URL=$(curl -s "https://api.github.com/repos/Kron4ek/Wine-Builds/releases?per_page=15" \
+            | jq -r '[.[] | select(.prerelease==false)] | .[].assets[].browser_download_url
+                     | select(test("/wine-[0-9.]+-amd64-wow64\\.tar\\.xz$"))' | head -1)
+          [ -n "$WINE_URL" ] || { echo "Wine WoW64 build tidak ditemukan"; exit 1; }
+          echo "Wine: $WINE_URL"
+          curl -L --fail -o wine.tar.xz "$WINE_URL"
+
+          # 2) rootfs Ubuntu x86_64 + library yang dibutuhkan Wine
+          curl -L --fail -o ubuntu-base.tar.gz "$UBUNTU_BASE_URL"
+          sudo mkdir -p bundle
+          sudo tar -xzf ubuntu-base.tar.gz -C bundle
+          sudo cp /etc/resolv.conf bundle/etc/resolv.conf
+          sudo mount --bind /proc bundle/proc
+          sudo mount --bind /dev bundle/dev
+          sudo chroot bundle /bin/bash -c "
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get install -y --no-install-recommends ca-certificates \
+              libfreetype6 libx11-6 libxext6 libxrender1 libxrandr2 libxi6 libxcursor1 \
+              libxcomposite1 libxfixes3 libxinerama1 libxxf86vm1 libfontconfig1 \
+              libasound2 libpulse0 libgl1 libvulkan1 libgnutls30 libopenal1 \
+              libsdl2-2.0-0 libudev1 libdbus-1-3 libxkbcommon0 libxkbcommon-x11-0
+            apt-get clean
+            rm -rf /var/lib/apt/lists/* /usr/share/doc /usr/share/man /var/cache/apt
+          "
+          sudo umount bundle/proc bundle/dev
+
+          # 3) taruh Wine di bundle/wine
+          sudo mkdir -p bundle/wine
+          sudo tar -xJf wine.tar.xz -C bundle/wine --strip-components=1
+          rm -f wine.tar.xz ubuntu-base.tar.gz
+
+          # 4) symlink absolut -> relatif (supaya valid setelah diekstrak di Android)
+          sudo python3 - <<'PY'
+          import os
+          root = os.path.abspath("bundle")
+          for d, ds, fs in os.walk(root):
+              for n in ds + fs:
+                  p = os.path.join(d, n)
+                  if os.path.islink(p):
+                      t = os.readlink(p)
+                      if t.startswith("/"):
+                          rel = os.path.relpath(os.path.join(root, t.lstrip("/")), d)
+                          os.remove(p)
+                          os.symlink(rel, p)
+          PY
+
+          # 5) kemas jadi asset APK
+          sudo env XZ_OPT="-T0 -6" tar -C bundle -cJf app/src/main/assets/wine_bundle.tar.xz .
+          sudo chown $USER app/src/main/assets/wine_bundle.tar.xz
+          sudo rm -rf bundle
+          ls -lh app/src/main/assets
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
         with:
-          gradle-version: '8.7'
-          validate-wrappers: false
+          gradle-version: '8.2'
 
-      - name: Build debug APK
-        run: gradle assembleDebug --stacktrace
+      - name: Generate wrapper & build
+        run: |
+          gradle wrapper --gradle-version 8.2
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
 
-      - uses: actions/upload-artifact@v4
+      - name: Rename APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk HulkLauncher.apk
+
+      - name: Upload single APK to Releases
+        uses: softprops/action-gh-release@v2
         with:
-          name: hulk-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('build-{0}', github.run_number) }}
+          name: Hulk Launcher ${{ github.ref_type == 'tag' && github.ref_name || format('build-{0}', github.run_number) }}
+          files: HulkLauncher.apk
