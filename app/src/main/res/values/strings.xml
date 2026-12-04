@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Hulk Launcher</string>
+    <string name="launch">Launch</string>
+    <string name="import_game">Import game folder</string>
+</resources>
