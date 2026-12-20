@@ -16,6 +16,7 @@ import android.system.Os;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -69,6 +70,10 @@ public class MainActivity extends Activity {
     private Button btnStart;
     private View logOverlay;
     private GameControlsView controls;
+    private TextView txtWine;
+    private volatile boolean wineReady = false;
+    private volatile boolean extracting = false;
+    private static final String BUNDLE = "wine_bundle.tar.xz";
     private ScrollView scroll;
     private File filesDir;
     private volatile Process proc;
@@ -88,6 +93,17 @@ public class MainActivity extends Activity {
         logOverlay = findViewById(R.id.logOverlay);
         btnStart = findViewById(R.id.btnStart);
         controls = findViewById(R.id.controls);
+        // teks status Wine dibuat lewat kode (tidak perlu ubah layout XML)
+        txtWine = new TextView(this);
+        txtWine.setTextSize(11);
+        txtWine.setGravity(Gravity.CENTER);
+        txtWine.setText("Wine: checking...");
+        txtWine.setTextColor(Color.parseColor("#B8C2BA"));
+        ViewGroup wineParent = (ViewGroup) txtStatus.getParent();
+        LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        wlp.topMargin = dp(4);
+        wineParent.addView(txtWine, wineParent.indexOfChild(txtStatus) + 1, wlp);
         controls.setSink(new GameControlsView.InputSink() {
             @Override public void onMove(float x, float y) { /* TODO: kirim ke X server (W/A/S/D) */ }
             @Override public void onLook(float dx, float dy) { /* TODO: mouse relatif */ }
@@ -129,6 +145,7 @@ public class MainActivity extends Activity {
 
         applyRefreshRate();
         log(nativeInfo());
+        prepareWine(); // ekstrak Wine otomatis saat app pertama dibuka
     }
 
     @Override
@@ -260,7 +277,7 @@ public class MainActivity extends Activity {
             txtStatus.setText("No game folder selected");
             txtStatus.setTextColor(Color.parseColor("#B8C2BA"));
         }
-        btnStart.setEnabled(perm && (ok || fallback));
+        btnStart.setEnabled(perm && (ok || fallback) && wineReady);
     }
 
     // ============================================================ touch controls dialog
@@ -317,7 +334,10 @@ public class MainActivity extends Activity {
         }
         new Thread(() -> {
             try {
-                extractWineBundle();
+                if (!wineReady) {
+                    log("Wine belum siap (" + (extracting ? "masih diekstrak" : "bundle tidak ada di APK") + ").");
+                    return;
+                }
                 File exe = selectedExe();
                 if (exe == null && hasAsset("hulk.exe")) exe = extractAssetExe();
                 if (exe == null) { log("Game not found. Select your game folder first."); return; }
@@ -398,15 +418,106 @@ public class MainActivity extends Activity {
     }
 
     // ============================================================ first-run extraction
-    private void extractWineBundle() throws IOException {
-        File marker = new File(filesDir, "rootfs/.extracted");
-        if (!marker.exists() && hasAsset("wine_bundle.tar.xz")) {
-            log("Extracting wine bundle (first run only, may take a while) ...");
-            extractTarXz(getAssets().open("wine_bundle.tar.xz"), new File(filesDir, "rootfs"));
-            new File(filesDir, "rootfs").mkdirs();
-            marker.createNewFile();
+    // ============================================================ Wine (ekstrak sekali di awal)
+    private boolean wineInstalled() {
+        return new File(filesDir, "rootfs/.extracted").exists()
+                && new File(filesDir, "rootfs/wine/bin/wine").exists();
+    }
+
+    private void setWineText(String t, String color) {
+        runOnUiThread(() -> {
+            txtWine.setText(t);
+            txtWine.setTextColor(Color.parseColor(color));
+        });
+    }
+
+    private void prepareWine() {
+        wineReady = wineInstalled();
+        if (wineReady) {
+            setWineText("Wine: ready", "#4CD964");
+            updateStatus();
+            return;
         }
-        chmodRecursive(new File(filesDir, "rootfs").getAbsolutePath());
+        if (!hasAsset(BUNDLE)) {
+            setWineText("Wine: not found in this APK (rebuild with the Wine bundle)", "#FF6B6B");
+            updateStatus();
+            return;
+        }
+        if (extracting) return;
+        extracting = true;
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        setWineText("Wine: preparing 0% (first run only, keep the app open)", "#FFB74D");
+        new Thread(() -> {
+            try {
+                File root = new File(filesDir, "rootfs");
+                deleteRecursive(root);
+                long total = 0;
+                try (android.content.res.AssetFileDescriptor afd = getAssets().openFd(BUNDLE)) {
+                    total = afd.getLength();
+                }
+                CountingStream cs = new CountingStream(getAssets().open(BUNDLE), total,
+                        pct -> setWineText("Wine: preparing " + pct + "% (first run only, keep the app open)", "#FFB74D"));
+                extractTarXz(cs, root);
+                chmodRecursive(root.getAbsolutePath());
+                new File(root, ".extracted").createNewFile();
+                wineReady = wineInstalled();
+                if (wineReady) setWineText("Wine: ready", "#4CD964");
+                else setWineText("Wine extracted, but wine/bin/wine is missing (wrong bundle layout)", "#FF6B6B");
+            } catch (Throwable t) {
+                wineReady = false;
+                setWineText("Wine extraction failed: " + t.getMessage(), "#FF6B6B");
+                log("Wine extraction failed: " + t);
+            } finally {
+                extracting = false;
+                runOnUiThread(() -> {
+                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    updateStatus();
+                });
+            }
+        }).start();
+    }
+
+    private static void deleteRecursive(File f) {
+        boolean link = java.nio.file.Files.isSymbolicLink(f.toPath());
+        if (!f.exists() && !link) return;
+        if (f.isDirectory() && !link) {
+            File[] kids = f.listFiles();
+            if (kids != null) for (File k : kids) deleteRecursive(k);
+        }
+        f.delete();
+    }
+
+    private static class CountingStream extends java.io.FilterInputStream {
+        private final long total;
+        private final IntConsumer cb;
+        private long count;
+        private int last = -1;
+
+        CountingStream(InputStream in, long total, IntConsumer cb) {
+            super(in);
+            this.total = total;
+            this.cb = cb;
+        }
+
+        @Override public int read() throws IOException {
+            int b = super.read();
+            if (b >= 0) tick(1);
+            return b;
+        }
+
+        @Override public int read(byte[] buf, int off, int len) throws IOException {
+            int n = super.read(buf, off, len);
+            if (n > 0) tick(n);
+            return n;
+        }
+
+        private void tick(int n) {
+            count += n;
+            if (total > 0) {
+                int p = (int) Math.min(99, count * 100 / total);
+                if (p != last) { last = p; cb.accept(p); }
+            }
+        }
     }
 
     private File extractAssetExe() throws IOException {
